@@ -1,0 +1,93 @@
+name: A4.5 identity
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  ci-identity:
+    name: ci-identity
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 10
+    env:
+      SNOWFLAKE_AUTHENTICATOR: WORKLOAD_IDENTITY
+      SNOWFLAKE_WORKLOAD_IDENTITY_PROVIDER: OIDC
+      SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+      PARTICIPANT_ID: ${{ vars.PARTICIPANT_ID }}
+      SNOWFLAKE_ROLE: TRAINING_CI_ROLE_${{ vars.PARTICIPANT_ID }}
+      SNOWFLAKE_WAREHOUSE: A45_P47_WH
+      SNOWFLAKE_DATABASE: A45_P47_DB
+      SNOWFLAKE_SCHEMA: CI_${{ vars.PARTICIPANT_ID }}
+    steps:
+      - name: Check assignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]]
+          [[ "$PARTICIPANT_ID" =~ ^P47$ ]]
+          [[ "${GITHUB_REPOSITORY#*/}" == "sales-analytics-dbt-${PARTICIPANT_ID,,}" ]]
+          [[ "$SNOWFLAKE_ACCOUNT" =~ ^[a-zA-Z0-9_]+-[a-zA-Z0-9_-]+$ ]]
+      - name: Install Snowflake CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          pipx install snowflake-cli==3.28.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          token=$(curl --fail --silent --show-error --proto '=https' \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=snowflakecomputing.com" |
+            jq -er '.value | strings | select(test("^[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$"))')
+          echo "::add-mask::$token"
+          echo "SNOWFLAKE_TOKEN=$token" >> "$GITHUB_ENV"
+      - name: Test connection
+        run: snow connection test -x
+      - name: Who am I
+        id: who
+        shell: bash
+        run: |
+          set -euo pipefail
+          sql=$(cat <<'SQL'
+          EXECUTE IMMEDIATE $$
+          DECLARE
+            raw_valid BOOLEAN;
+            wrong_size EXCEPTION (-20005, 'Expected RAW counts 3/7/6/4');
+            mismatch EXCEPTION (-20004, 'Unexpected identity or target');
+          BEGIN
+            IF (COALESCE(CURRENT_USER(),'') <> 'TRAINING_CI_USER_IDTOKEN'
+             OR COALESCE(CURRENT_ROLE(),'') <> 'TRAINING_CI_ROLE_IDTOKEN'
+             OR COALESCE(CURRENT_WAREHOUSE(),'') <> 'A45_P47_WH'
+             OR COALESCE(CURRENT_DATABASE(),'') <> 'A45_P47_DB'
+             OR COALESCE(CURRENT_SCHEMA(),'') <> 'CI_IDTOKEN'
+             OR COALESCE(UPPER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()),'') <> UPPER('ACCOUNTIDENTIFIER')) THEN
+              RAISE mismatch;
+            END IF;
+            SELECT (SELECT COUNT(*) FROM RAW.RAW_CUSTOMERS) = 3
+               AND (SELECT COUNT(*) FROM RAW.RAW_ORDERS) = 7
+               AND (SELECT COUNT(*) FROM RAW.RAW_PAYMENTS) = 6
+               AND (SELECT COUNT(*) FROM RAW.RAW_REFUNDS) = 4
+              INTO :raw_valid;
+            IF (NOT COALESCE(raw_valid, FALSE)) THEN
+              RAISE wrong_size;
+            END IF;
+            RETURN CURRENT_USER() || ' / ' || CURRENT_ROLE() || ' / ' || CURRENT_WAREHOUSE()
+                || ' / ' || CURRENT_DATABASE() || '.' || CURRENT_SCHEMA();
+          END;
+          $$;
+          SQL
+          )
+          sql="${sql//IDTOKEN/$PARTICIPANT_ID}"
+          snow sql -x -q "${sql//ACCOUNTIDENTIFIER/$SNOWFLAKE_ACCOUNT}"
+          snow sql -x -q "SELECT (SELECT COUNT(*) FROM RAW.RAW_CUSTOMERS) AS customers,
+            (SELECT COUNT(*) FROM RAW.RAW_ORDERS) AS orders_loaded,
+            (SELECT COUNT(*) FROM RAW.RAW_PAYMENTS) AS payments,
+            (SELECT COUNT(*) FROM RAW.RAW_REFUNDS) AS refunds"
+
+          digest=$(printf '%s' "$GITHUB_REPOSITORY_ID|$PARTICIPANT_ID|${SNOWFLAKE_ACCOUNT^^}|$GITHUB_SHA|$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" | sha256sum)
+          echo "session=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Confirm identity run=${{ github.run_id }}/${{ github.run_attempt }} session=${{ steps.who.outputs.session }}
+        env:
+          SESSION: ${{ steps.who.outputs.session }}
+        run: '[[ "$SESSION" =~ ^[0-9a-f]{64}$ ]]'

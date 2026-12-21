@@ -1,0 +1,12 @@
+version: 2
+
+sources:
+  - name: sales_raw
+    database: A45_P47_DB
+    schema: RAW
+
+    tables:
+      - name: raw_customers
+      - name: raw_orders
+      - name: raw_payments
+      - name: raw_refunds

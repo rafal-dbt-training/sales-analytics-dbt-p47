@@ -1,0 +1,15 @@
+name: sales_analytics
+version: '1.0.0'
+config-version: 2
+
+profile: sales_analytics
+
+model-paths: ["models"]
+docs-paths: ["docs"]
+
+models:
+  sales_analytics:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
