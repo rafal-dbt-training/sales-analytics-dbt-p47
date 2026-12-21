@@ -1,0 +1,149 @@
+name: dbt PR CI
+
+'on':
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: dbt-ci-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  source:
+    name: ci-source
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Validate PR source merge=${{ github.sha }} run=${{ github.run_id }}/${{ github.run_attempt }}
+        shell: bash
+        env:
+          PARTICIPANT_ID: ${{ vars.PARTICIPANT_ID }}
+          PR_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main ]]
+          [[ "$GITHUB_REPOSITORY" == "$PR_REPOSITORY" && "$GITHUB_REPOSITORY_ID" == "$PR_REPOSITORY_ID" ]]
+          [[ "$PARTICIPANT_ID" =~ ^P47$ ]]
+          [[ "${GITHUB_REPOSITORY#*/}" == "sales-analytics-dbt-${PARTICIPANT_ID,,}" ]]
+          [[ "$GITHUB_HEAD_REF" == "feature/sales-${PARTICIPANT_ID,,}" ]]
+
+  ci:
+    name: ci-snowflake
+    needs: source
+    if: needs.source.result == 'success'
+    outputs:
+      session: ${{ steps.seal.outputs.session }}
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+
+    env:
+      SNOWFLAKE_AUTHENTICATOR: WORKLOAD_IDENTITY
+      SNOWFLAKE_WORKLOAD_IDENTITY_PROVIDER: OIDC
+      SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_ROLE: TRAINING_CI_ROLE_${{ vars.PARTICIPANT_ID }}
+      SNOWFLAKE_WAREHOUSE: A45_P47_WH
+      SNOWFLAKE_DATABASE: A45_P47_DB
+      SNOWFLAKE_SCHEMA: CI_${{ vars.PARTICIPANT_ID }}
+      PARTICIPANT_ID: ${{ vars.PARTICIPANT_ID }}
+      DBT_OBJECT: A45_P47_DB.CI_${{ vars.PARTICIPANT_ID }}.SALES_ANALYTICS_CI
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      PR_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+
+    steps:
+      - name: Check out proposed merge
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check branch and revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ci/revision.sh
+
+      - name: Install Snowflake CLI and sign in
+        shell: bash
+        run: |
+          set -euo pipefail
+          pipx install snowflake-cli==3.28.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          token=$(curl --fail --silent --show-error --proto '=https' \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=snowflakecomputing.com" |
+            jq -er '.value | strings | select(test("^[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$"))')
+          echo "::add-mask::$token"
+          echo "SNOWFLAKE_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Confirm CI session
+        id: route
+        run: |
+          set -euo pipefail
+          snow connection test -x
+          python3 -c 'from yaml import SafeLoader' || python3 -m pip install --quiet --disable-pip-version-check PyYAML==6.0.3
+          python3 ci/check.py route
+
+      - name: Deploy CI project
+        run: |
+          set -euo pipefail
+          snow dbt deploy "$DBT_OBJECT" --source . --default-target ci --dbt-version 1.12.3 -x
+
+      - name: Build and test CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+          snow dbt execute -x "$DBT_OBJECT" build --target ci
+          } 2>&1 | tee "$RUNNER_TEMP/a4-build.log"
+
+      - name: Refresh Snowflake sign-in
+        shell: bash
+        run: |
+          set -euo pipefail
+          token=$(curl --fail --silent --show-error --proto '=https' \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=snowflakecomputing.com" |
+            jq -er '.value | strings | select(test("^[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$"))')
+          echo "::add-mask::$token"
+          echo "SNOWFLAKE_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Verify Build, required tests and KPI
+        id: gate
+        run: bash ci/verify_release_gate.sh "$DBT_OBJECT" ci
+
+      - name: Confirm current PR revision pr=${{ github.event.pull_request.number }} base=${{ github.event.pull_request.base.sha }} head=${{ github.event.pull_request.head.sha }} run=${{ github.run_id }}/${{ github.run_attempt }}
+        id: seal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACCOUNT_BEFORE: ${{ steps.route.outputs.account }}
+          ACCOUNT_AFTER: ${{ steps.gate.outputs.account }}
+        run: bash ci/revision.sh seal
+
+  result:
+    name: dbt-ci
+    needs: [source, ci]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Verify CI results run=${{ github.run_id }}/${{ github.run_attempt }} session=${{ needs.ci.outputs.session }}
+        shell: bash
+        env:
+          SOURCE_RESULT: ${{ needs.source.result }}
+          CI_RESULT: ${{ needs.ci.result }}
+          SESSION: ${{ needs.ci.outputs.session }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RESULT" == success && "$CI_RESULT" == success ]]
+          [[ "$SESSION" =~ ^[0-9a-f]{64}$ ]]
