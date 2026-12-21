@@ -1,0 +1,10 @@
+version: 2
+exposures:
+  - name: sales_region_report
+    type: dashboard
+    maturity: low
+    description: Monthly review of eligible orders by Sales Operations.
+    depends_on:
+      - ref('mart_revenue_by_region')
+    owner:
+      name: Sales Operations

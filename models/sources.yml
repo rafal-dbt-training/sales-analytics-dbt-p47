@@ -7,6 +7,35 @@ sources:
 
     tables:
       - name: raw_customers
+        columns:
+          - name: customer_id
+            data_tests:
+              - not_null:
+                  name: check_raw_customer_id
+              - unique:
+                  name: check_raw_customer_unique
       - name: raw_orders
+        columns:
+          - name: order_id
+            data_tests:
+              - not_null:
+                  name: check_raw_order_id
+              - unique:
+                  name: check_raw_order_unique
+          - name: customer_id
+            data_tests:
+              - relationships:
+                  name: warn_unknown_customer
+                  arguments:
+                    to: "source('sales_raw', 'raw_customers')"
+                    field: customer_id
+                  config:
+                    severity: warn
+          - name: order_amount
+            data_tests:
+              - non_negative:
+                  name: warn_negative_amount
+                  config:
+                    severity: warn
       - name: raw_payments
       - name: raw_refunds

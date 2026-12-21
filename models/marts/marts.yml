@@ -1,0 +1,32 @@
+version: 2
+models:
+  - name: dim_customer
+    columns:
+      - name: customer_id
+        data_tests: [not_null, unique]
+  - name: fct_order
+    description: |
+      Each row represents one eligible order used to calculate regional revenue in the Sales Operations report.
+      {{ doc('sales_business_rules') }}
+    columns:
+      - name: order_id
+        data_tests: [not_null, unique]
+      - name: customer_id
+        data_tests:
+          - not_null
+          - relationships:
+              name: check_fact_customer
+              arguments:
+                to: ref('dim_customer')
+                field: customer_id
+      - name: region
+        description: Customer region from the customer dimension, trimmed and uppercased in stg_customers.
+        data_tests: [not_null]
+      - name: order_amount
+        data_tests: [not_null, non_negative]
+  - name: mart_revenue_by_region
+    columns:
+      - name: region
+        data_tests: [not_null, unique]
+      - name: total_revenue
+        data_tests: [not_null, non_negative]
