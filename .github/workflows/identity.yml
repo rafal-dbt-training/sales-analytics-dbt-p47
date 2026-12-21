@@ -64,11 +64,10 @@ jobs:
              OR COALESCE(UPPER(CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME()),'') <> UPPER('ACCOUNTIDENTIFIER')) THEN
               RAISE mismatch;
             END IF;
-            SELECT (SELECT COUNT(*) FROM RAW.RAW_CUSTOMERS) = 3
+            raw_valid := (SELECT (SELECT COUNT(*) FROM RAW.RAW_CUSTOMERS) = 3
                AND (SELECT COUNT(*) FROM RAW.RAW_ORDERS) = 7
                AND (SELECT COUNT(*) FROM RAW.RAW_PAYMENTS) = 6
-               AND (SELECT COUNT(*) FROM RAW.RAW_REFUNDS) = 4
-              INTO :raw_valid;
+               AND (SELECT COUNT(*) FROM RAW.RAW_REFUNDS) = 4);
             IF (NOT COALESCE(raw_valid, FALSE)) THEN
               RAISE wrong_size;
             END IF;
